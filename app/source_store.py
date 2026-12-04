@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import psycopg
 from psycopg.errors import UniqueViolation
 
 from .config import settings
@@ -18,6 +19,17 @@ from .db import db_connect
 from .errors import NotFound
 
 SEVERITIES = {"info", "warning", "critical"}
+
+#: 源库写事务串行化咨询锁键（固定 BIGINT）。
+#: 所有登记 / 改派 / 撤销事务都在第一条语句获取同一把事务级咨询锁，
+#: 使并发写事务在数据库层面排队提交，保证 source_changes.id 的分配顺序
+#: 与事务提交顺序一致，收窄“先写变更记录（小 id）却后提交”的交错窗口。
+#: 同步侧的安全水位协议（app/sync.py）不依赖本锁，对直连事务交错同样生效。
+SOURCE_WRITE_LOCK_KEY = 812345678901234567
+
+
+def _acquire_source_write_lock(conn: psycopg.Connection) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (SOURCE_WRITE_LOCK_KEY,))
 
 
 def _now_alert_no() -> str:
@@ -90,6 +102,7 @@ def create_alert(
     with db_connect(settings.source_dsn) as conn:
         try:
             with conn.transaction():
+                _acquire_source_write_lock(conn)
                 conn.execute(
                     """
                     INSERT INTO alerts
@@ -112,6 +125,7 @@ def create_alert(
             candidate = _now_alert_no()
             alert_id = uuid.uuid4()
             with conn.transaction():
+                _acquire_source_write_lock(conn)
                 conn.execute(
                     """
                     INSERT INTO alerts
@@ -137,6 +151,7 @@ def reassign_alert(alert_no: str, new_site: str) -> dict[str, Any]:
 
     with db_connect(settings.source_dsn) as conn:
         with conn.transaction():
+            _acquire_source_write_lock(conn)
             row = conn.execute(
                 """
                 UPDATE alerts
@@ -164,6 +179,7 @@ def revoke_alert(alert_no: str) -> dict[str, Any]:
     """撤销告警。已撤销则幂等返回当前状态，不重复产生变更。"""
     with db_connect(settings.source_dsn) as conn:
         with conn.transaction():
+            _acquire_source_write_lock(conn)
             row = conn.execute(
                 """
                 UPDATE alerts

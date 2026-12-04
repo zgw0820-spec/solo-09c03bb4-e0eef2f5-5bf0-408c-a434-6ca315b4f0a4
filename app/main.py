@@ -236,8 +236,10 @@ def switch_subscription(body: SwitchIn) -> dict[str, Any]:
 
 
 @app.post("/api/sync/run", tags=["sync"])
-def run_sync() -> dict[str, Any]:
-    return sync.sync_once()
+def run_sync(inject_failure: str | None = Query(default=None)) -> dict[str, Any]:
+    if inject_failure not in (None, "downstream_batch"):
+        raise DutyError(f"不支持的同步故障注入类型：{inject_failure!r}")
+    return sync.sync_once(inject_failure=inject_failure)
 
 
 @app.get("/api/sync/status", tags=["sync"])

@@ -84,6 +84,28 @@ REPLICA_UPSERT_SQL = """
         synced_at = now()
 """
 
+#: 探测源库上是否有“正在写 source_changes”的其他事务。
+#: 变更 id 由 identity 序列在 INSERT 时分配，而表级 RowExclusiveLock 在
+#: INSERT 语句开始时就持有、直到事务提交/回滚。探测到该锁即意味着可能存在
+#: “已分配较小 id、但尚未提交”的变更（提交顺序可能晚于 id 更大的事务），
+#: 此时同步/换订水位不得越过本批最大 id。
+SOURCE_CHANGES_WRITERS_SQL = """
+    SELECT EXISTS (
+        SELECT 1
+          FROM pg_locks
+         WHERE relation = %s::regclass
+           AND mode = 'RowExclusiveLock'
+           AND granted
+           AND pid <> pg_backend_pid()
+    ) AS active
+"""
+
+
+def _source_changes_writers_active(src: psycopg.Connection) -> bool:
+    """源库 source_changes 上是否存在其他未结束的写事务。"""
+    row = src.execute(SOURCE_CHANGES_WRITERS_SQL, ("source_changes",)).fetchone()
+    return bool(row and row["active"])
+
 
 def _set_status(**patch: Any) -> None:
     with _last_sync_lock:
@@ -119,13 +141,17 @@ def normalize_sites(raw: Any) -> list[str]:
     return sites
 
 
-def sync_once() -> dict[str, Any]:
-    """执行一轮增量同步（加锁）。供后台线程与 /api/sync/run 调用。"""
+def sync_once(inject_failure: str | None = None) -> dict[str, Any]:
+    """执行一轮增量同步（加锁）。供后台线程与 /api/sync/run 调用。
+
+    ``inject_failure="downstream_batch"`` 仅用于故障演练：在下游批事务内
+    提交前主动失败，验证整批回滚与重试不丢变更。
+    """
     with ops_lock:
-        return _sync_once_locked()
+        return _sync_once_locked(inject_failure)
 
 
-def _sync_once_locked() -> dict[str, Any]:
+def _sync_once_locked(inject_failure: str | None = None) -> dict[str, Any]:
     _set_status(running=True, error=None)
     started = time.monotonic()
     try:
@@ -140,12 +166,13 @@ def _sync_once_locked() -> dict[str, Any]:
                 return result
 
             sites = list(sub["site_codes"])
-            cursor = int(sub["cursor_change_id"])
-            last_cursor = cursor
+            #: 已持久化的安全水位；只有整批应用成功且允许推进时才前移。
+            durable_cursor = int(sub["cursor_change_id"])
             processed = upserted = deleted = batches = 0
+            conservative_rounds = 0
 
             while True:
-                # 1) 从源库读出本批变更及其当前状态（源库不可达在这里显式转义）
+                # 1) 从源库读出本批已提交变更及其当前状态（源库不可达显式转义）
                 try:
                     with db_connect(settings.source_dsn) as src:
                         changes = src.execute(
@@ -156,7 +183,7 @@ def _sync_once_locked() -> dict[str, Any]:
                              ORDER BY id ASC
                              LIMIT %s
                             """,
-                            (cursor, settings.batch_size),
+                            (durable_cursor, settings.batch_size),
                         ).fetchall()
                         if not changes:
                             break
@@ -170,6 +197,8 @@ def _sync_once_locked() -> dict[str, Any]:
                             """,
                             (ids,),
                         ).fetchall()
+                        # 读取时刻源库是否还有“已写出箱记录但未提交”的事务。
+                        writers_active = _source_changes_writers_active(src)
                 except psycopg.OperationalError as exc:
                     raise SourceUnavailable(
                         "源库不可达，本轮增量同步中止；下游继续保留此前已收到的告警。"
@@ -177,6 +206,7 @@ def _sync_once_locked() -> dict[str, Any]:
                     ) from exc
 
                 state = {a["id"]: a for a in alert_rows}
+                batch_max = int(changes[-1]["id"])
 
                 # 2) 下游单事务应用整批，并推进水位
                 with ds.transaction():
@@ -201,7 +231,20 @@ def _sync_once_locked() -> dict[str, Any]:
                             )
                             deleted += cur.rowcount or 0
 
-                    new_cursor = int(changes[-1]["id"])
+                    if inject_failure == "downstream_batch":
+                        raise RuntimeError(
+                            "inject_failure=downstream_batch："
+                            "模拟下游一批写入在提交前失败（整事务回滚）"
+                        )
+
+                    # 水位推进规则（修复“先写记录、后提交”导致的漏同步）：
+                    # 有在途写者时，batch_max 之前可能存在更小的未提交 id；
+                    # 若水位跳到 batch_max，那笔变更提交后将永远不满足
+                    # id > cursor。此时水位保持在本批之前的安全水位；本批
+                    # 镜像结果已随事务落库（应用幂等），下轮从同一水位重扫。
+                    # 无在途写者时，编号空缺只可能来自回滚（序列空洞），
+                    # 可安全越过，水位推进到 batch_max。
+                    new_cursor = durable_cursor if writers_active else batch_max
                     ds.execute(
                         """
                         UPDATE subscription
@@ -217,19 +260,34 @@ def _sync_once_locked() -> dict[str, Any]:
                         """,
                         (json.dumps(
                             {
-                                "from_cursor": cursor,
+                                "from_cursor": durable_cursor,
                                 "to_cursor": new_cursor,
+                                "batch_max_id": batch_max,
                                 "changes": len(changes),
                                 "scope_sites": sites,
+                                "source_writers_active": writers_active,
+                                "mode": (
+                                    "hold_safe_cursor"
+                                    if writers_active else "advance"
+                                ),
                             },
                             ensure_ascii=False,
                         ),),
                     )
 
-                cursor = new_cursor
-                last_cursor = new_cursor
+                durable_cursor = new_cursor
                 processed += len(changes)
                 batches += 1
+
+                if writers_active:
+                    conservative_rounds += 1
+                    logger.info(
+                        "sync holds cursor #%s (batch max #%s, %s changes) while "
+                        "source_changes has in-flight writers; next round replays",
+                        durable_cursor, batch_max, len(changes),
+                    )
+                    # 水位未越过在途区间，结束本轮；下一轮从同一安全水位重扫。
+                    break
                 if len(changes) < settings.batch_size:
                     break
 
@@ -238,8 +296,9 @@ def _sync_once_locked() -> dict[str, Any]:
                 "processed_changes": processed,
                 "upserted": upserted,
                 "deleted": deleted,
-                "cursor": last_cursor,
+                "cursor": durable_cursor,
                 "batches": batches,
+                "conservative_rounds": conservative_rounds,
                 "scope_sites": sites,
                 "duration_ms": int((time.monotonic() - started) * 1000),
             }
@@ -302,6 +361,7 @@ def switch_subscription(
                 )
 
             old_sites = list(sub["site_codes"])
+            old_cursor = int(sub["cursor_change_id"])
             new_generation = int(sub["generation"]) + 1
 
             # ---- 阶段 1：源库一致性快照（REPEATABLE READ）----
@@ -315,6 +375,9 @@ def switch_subscription(
                                 "SELECT COALESCE(MAX(id), 0) AS m FROM source_changes"
                             ).fetchone()["m"]
                         )
+                        # 快照视图看不到在途未提交行；再探测是否存在在途写者，
+                        # 以决定新订阅水位能否直接取快照最大 id。
+                        writers_active = _source_changes_writers_active(src)
             except SourceUnavailable:
                 raise
             except Exception as exc:  # noqa: BLE001 - 统一转成“换订中止”
@@ -330,6 +393,18 @@ def switch_subscription(
                     "读取源库新辖区完整清单失败，换订已中止，"
                     f"旧订阅 {old_sites} 保持不变。原因：{type(exc).__name__}: {exc}"
                 ) from exc
+
+            # 快照时刻有在途出箱写事务时，max_cursor 之前可能藏着“已写记录、
+            # 未提交”的更小 id（正是快照没看到的那笔变更）。新订阅水位回退到
+            # 换订前的安全水位：该变更提交后会被换订后的增量按新辖区重扫，
+            # 不会被快照水位永久跨过。无在途写者时取快照最大 id（空缺仅为
+            # 回滚空洞，不影响）。
+            if writers_active:
+                stored_cursor = old_cursor
+                cursor_mode = "hold_previous_safe_cursor"
+            else:
+                stored_cursor = max_cursor
+                cursor_mode = "snapshot_max"
 
             # ---- 阶段 2：下游单事务原子整体替换 ----
             try:
@@ -357,7 +432,9 @@ def switch_subscription(
                             "inject_failure=downstream_commit："
                             "模拟下游换订事务在提交前失败"
                         )
-                    # 2.4 切换订阅指针：新站点 + 新代次 + 快照水位
+                    # 2.4 切换订阅指针：新站点 + 新代次 + 持久水位
+                    #     （无在途写者时=快照最大 id；有则=换订前安全水位，
+                    #      保证快照未看到的在途变更提交后仍按新辖区增量同步）
                     ds.execute(
                         """
                         UPDATE subscription
@@ -373,7 +450,7 @@ def switch_subscription(
                         (
                             sites,
                             new_generation,
-                            max_cursor,
+                            stored_cursor,
                             f"换订：{old_sites} -> {sites}",
                         ),
                     )
@@ -396,7 +473,10 @@ def switch_subscription(
                                 "generation": new_generation,
                                 "old_sites": old_sites,
                                 "new_sites": sites,
-                                "cursor": max_cursor,
+                                "snapshot_cursor": max_cursor,
+                                "stored_cursor": stored_cursor,
+                                "cursor_mode": cursor_mode,
+                                "source_writers_active": writers_active,
                                 "alert_count": len(snapshot),
                                 "injected_failure": inject_failure,
                             },
@@ -423,8 +503,10 @@ def switch_subscription(
                 ) from exc
 
             logger.info(
-                "switch committed gen=%s %s -> %s alerts=%s cursor=%s",
+                "switch committed gen=%s %s -> %s alerts=%s snapshot_cursor=%s "
+                "stored_cursor=%s mode=%s writers_active=%s",
                 new_generation, old_sites, sites, len(snapshot), max_cursor,
+                stored_cursor, cursor_mode, writers_active,
             )
             return {
                 "ok": True,
@@ -433,11 +515,17 @@ def switch_subscription(
                 "new_sites": sites,
                 "alert_count": len(snapshot),
                 "snapshot_cursor": max_cursor,
+                "cursor": stored_cursor,
+                "cursor_mode": cursor_mode,
+                "source_writers_active": writers_active,
                 "injected_failure": inject_failure,
                 "alerts": snapshot,
                 "message": (
                     f"换订生效：下游已在一个事务内替换为新辖区 {sites} 的 "
                     f"{len(snapshot)} 条告警完整清单（代次 {new_generation}）"
+                    + ("；检测到源库在途变更，水位保持换订前安全值，"
+                       "在途变更提交后将按新辖区增量补齐"
+                       if writers_active else "")
                 ),
             }
 

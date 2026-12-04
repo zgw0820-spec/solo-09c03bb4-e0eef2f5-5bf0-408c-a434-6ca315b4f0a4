@@ -9,7 +9,11 @@
 - 两个互相独立的 PostgreSQL 15 实例：`source-db`（源告警）与 `downstream-db`（下游副本）
 - Docker Compose 一键启动两库 + 网页；自带**重叠站点换订样例**
 - `scripts/trial_run.py`：58 项断言的端到端试跑，含故障注入回滚与真实停源库演练
-- 实测结果见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)（58/58 通过）
+- `scripts/concurrency_check.py`：**58 项并发交错 / 失败重试校验**，确定性复现
+  “先写变更记录后提交”的漏同步、换订快照在途变更、回滚编号空缺、下游批失败重试
+- 实测结果见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)（样例试跑 58/58）与
+  [`docs/CONCURRENCY_FIX_REPORT.md`](docs/CONCURRENCY_FIX_REPORT.md)
+  （并发修复说明 + 修复前复现证据 + 修复后 58/58）
 
 ---
 
@@ -106,6 +110,32 @@ python3 scripts/trial_run.py --base http://localhost:8000 --reset --outage-drill
 脚本阶段与断言见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) 与
 [`docs/evidence/trial-run-output.txt`](docs/evidence/trial-run-output.txt)（最近一次实测完整输出，58/58 通过）。
 
+### 3.1 并发交错与失败重试校验（漏同步修复回归）
+
+`scripts/concurrency_check.py` 用 HTTP 驱动网页，并用直连两库的挂起事务
+确定性构造提交交错，共 58 项断言，覆盖：两值班员并发改派时“先写出箱
+记录（小 id）后提交”的晚提交变更不丢；换订快照未看到的在途变更提交后
+按**新辖区**同步；回滚造成的编号空缺不卡同步；下游一批写入失败后重试
+不跳过未落库变更；8 线程网页并发改派风暴。
+
+```bash
+pip install httpx "psycopg[binary]"   # 并发脚本额外需要 psycopg 直连两库
+# 栈已由 docker compose up -d --build 启动（脚本默认连 127.0.0.1:8000 与
+# 发布端口 15432/15433；默认先 /api/admin/reset，可反复复跑）
+python3 scripts/concurrency_check.py --reset
+
+# 只跑某个阶段（1 提交交错 / 2 换订在途 / 3 回滚空洞 / 4 批失败重试 / 5 并发风暴）
+python3 scripts/concurrency_check.py --reset --only 1,2
+# 裸机双 PG 时覆盖 DSN
+python3 scripts/concurrency_check.py --reset \
+  --source-dsn "postgresql://duty@127.0.0.1:55432/source" \
+  --downstream-dsn "postgresql://duty@127.0.0.1:55433/downstream"
+```
+
+修复原理、修复前基线复现输出与修复后实测证据见
+[`docs/CONCURRENCY_FIX_REPORT.md`](docs/CONCURRENCY_FIX_REPORT.md)
+与 `docs/evidence/concurrency-*.txt|json`。
+
 ---
 
 ## 4. 后端设计与关键语义
@@ -133,13 +163,27 @@ python3 scripts/trial_run.py --base http://localhost:8000 --reset --outage-drill
 后台线程每 `SYNC_INTERVAL_SECONDS`（Compose 中 2s）执行一轮，也可
 `POST /api/sync/run` 手动触发：
 
-1. 从下游读 `subscription`（站点范围 + 水位）；
-2. 从源库按 `source_changes.id > cursor` 分批取变更及告警当前状态；
+1. 从下游读 `subscription`（站点范围 + 安全水位）；
+2. 从源库按 `source_changes.id > cursor` 分批取**已提交**变更及告警当前状态；
+   同时查 `pg_locks` 判断源库 `source_changes` 上是否有其他未结束的写事务
+   （已写出箱记录但可能尚未提交）；
 3. 在下游**一个事务**内逐行应用：
    - 告警当前站点在订阅内 → `INSERT ... ON CONFLICT (id) DO UPDATE` 全量镜像；
    - 告警已改派到订阅外 → 从下游 `alerts` 删除（越界退出）；
-   - 推进 `subscription.cursor_change_id` 并写 `sync_log`；
-4. 源库不可达时本轮返回 502 并记录错误，后台下轮继续重试；下游已有数据不受影响。
+   - 水位推进与应用同事务：**无在途写者**时水位推进到本批最大 id（回滚留下的
+     序列编号空洞可安全越过，不卡同步）；**有在途写者**时水位保持在本批之前的
+     安全值（本批结果幂等落库），下一轮从同一水位重扫——这样“先分配小 id、
+     后提交”的那笔变更提交后一定会被补消费，不会被 `id > cursor` 永久跳过；
+   - 写 `sync_log`（含 `mode=advance/hold_safe_cursor` 与
+     `source_writers_active`）；
+4. 批次内任意写入失败（含 `?inject_failure=downstream_batch` 演练）整批回滚、
+   水位不前进，重试重新消费整批，不跳过未落库变更；
+5. 源库不可达时本轮返回 502 并记录错误，后台下轮继续重试；下游已有数据不受影响。
+
+此外，源库登记 / 改派 / 撤销事务在第一条语句获取同一把
+`pg_advisory_xact_lock`，让经网页/API 的并发写在数据库层排队，
+`source_changes.id` 分配顺序与提交顺序一致；上述水位协议不依赖该锁，
+对直连数据库的事务交错同样有效。
 
 所有关键操作（后台同步 / 手动同步 / 换订 / 重置）由进程内 `RLock` 串行化，
 避免切换与同步交叉。
@@ -161,7 +205,11 @@ python3 scripts/trial_run.py --base http://localhost:8000 --reset --outage-drill
 - 阶段 2 失败（如下游错误，或请求带 `inject_failure:"downstream_commit"` 演练钩子）：
   事务整体回滚（DELETE/INSERT/UPDATE 全部撤销），记录 `failed` 审计，返回 500，
   `subscription` 仍是旧行、`alerts` 仍是旧清单，后台同步继续按旧范围运行。
-- 快照水位写入新订阅，换订后增量只消费快照之后的新变更，不重不漏。
+- 快照水位 `max(source_changes.id)` 记录在审计与响应的 `snapshot_cursor`；
+  若快照时刻探测到源库在途出箱写者，新订阅的持久水位回退为换订前的安全
+  水位（`cursor_mode=hold_previous_safe_cursor`）：快照没看到的那笔在途
+  变更提交后，会被换订后的增量按**新辖区**重扫补齐；无在途写者时持久
+  水位即快照最大 id。两种情况下换订后增量都不重不漏、且不是每轮全量重刷。
 
 ### 4.4 源库断开仍可查下游
 
@@ -189,7 +237,7 @@ python3 scripts/trial_run.py --base http://localhost:8000 --reset --outage-drill
 | `GET` | `/api/downstream/switch-history` | 换订审计 |
 | `GET` | `/api/downstream/sync-log` | 同步/换订日志 |
 | `POST` | `/api/subscription/switch` | 原子换订：`{"site_codes":["RIVERSIDE","WEST"],"inject_failure":null}` |
-| `POST` | `/api/sync/run` | 立即同步一轮 |
+| `POST` | `/api/sync/run` | 立即同步一轮（可选 `?inject_failure=downstream_batch` 演练批失败回滚） |
 | `GET` | `/api/sync/status` | 最近同步结果/错误 |
 | `POST` | `/api/admin/reset` | 清空两库并重播样例（仅 `ALLOW_RESET=1`） |
 
@@ -226,11 +274,14 @@ python3 scripts/trial_run.py --base http://localhost:8000 --reset --outage-drill
 │   ├── source_store.py       # 源告警登记/改派/撤销 + outbox
 │   ├── downstream_store.py   # 下游查询/订阅/审计只读访问
 │   ├── sync.py               # 增量同步、原子换订、后台线程、串行锁
-│   └── static/               # 控制台 index.html / app.js / styles.css
+│   ├── static/               # 控制台 index.html / app.js / styles.css
+│   └── sync.py               # 增量同步（在途写者探测+安全水位）、原子换订、后台线程、串行锁
 ├── scripts/
-│   └── trial_run.py          # 58 项断言端到端试跑（含停源库演练）
+│   ├── trial_run.py          # 58 项断言端到端试跑（含停源库演练）
+│   └── concurrency_check.py  # 58 项并发交错/换订在途/空洞/批失败重试校验（可复跑）
 └── docs/
-    ├── TEST_REPORT.md        # 交付核对与实测报告
+    ├── TEST_REPORT.md        # 交付核对与实测报告（样例试跑 58/58）
+    ├── CONCURRENCY_FIX_REPORT.md  # 并发漏同步修复说明、修复前后实测与复跑步骤
     └── evidence/             # 最近一次实测完整输出与结构化结果
 ```
 
@@ -260,5 +311,7 @@ python3 scripts/trial_run.py --base http://127.0.0.1:8000 --reset
 - 控制台与 API 暂无登录/多租户与权限控制（演示/值班内网工具定位）；
 - 换订串行锁为单进程内锁，Compose 中 web 以单 worker 运行；多副本部署需改用
   下游库咨询锁或分布式锁；
-- 本沙箱无容器运行时，`docker compose up` 未在本机实际执行（YAML/Dockerfile 已校验，
-  应用已在同版本 PostgreSQL 15 上完整实测）。
+- 本沙箱无容器运行时，`docker compose up` 未在本机实际执行（YAML/Compose
+  配置已校验，应用已在同版本 PostgreSQL 15.18 双实例上完整实测，含
+  并发修复的 58 项校验与原 58 项试跑）；请在有 Docker 的环境按第 2/3/3.1 节
+  复跑签收，详见 [`docs/CONCURRENCY_FIX_REPORT.md`](docs/CONCURRENCY_FIX_REPORT.md) 第 4/5 节。

@@ -1,0 +1,88 @@
+
+========================================================================
+阶段 0：等待网页与两库就绪
+========================================================================
+  [PASS] 网页 /api/health 可访问 —— status=ok
+  [PASS] 两库均连通 —— source=True downstream=True
+  [PASS] 调用 /api/admin/reset 重置两库样例 —— HTTP 200 {"wiped":true,"seed":{"seeded_source_alerts":9,"created_subscription":true,"old_sites":["EAST","RIVERSIDE"],"new_sites":["RIVERSIDE","WEST"],"overlap_sites":["RIVERSIDE"]},"sync":{"ok":true,"processed
+  [PASS] 重置后旧辖区基线 7 条种子已同步 —— count=7
+
+========================================================================
+阶段 1：提交交错 —— 先写变更记录的事务后提交，晚提交的改派不得丢失
+========================================================================
+  [PASS] 登记 ALM-CONC-1204020207c144-A @EAST —— HTTP 201
+  [PASS] 登记 ALM-CONC-1204020207c144-B @RIVERSIDE —— HTTP 201
+  [PASS] A/B 登记后均已同步下游
+  [PASS] T1 已写入变更记录（低 id）且事务未提交 —— change id=12
+  [PASS] T2 经网页改派 B -> EAST 返回 200 —— HTTP 200 {"ok":true,"alert":{"id":"90771b91-c86b-4097-aaa7-29a30053735e","alert_no":"ALM-CONC-1204020207c144-B","site_code":"EAST","title":"并发校验 B（快提交事务）","severity":"in
+  [PASS] 交错构造成立：T2 变更 id 大于 T1 —— id_a=12 id_b=13
+  [PASS] 交错期间手动同步返回 200 —— HTTP 200 {"ok":true,"processed_changes":1,"upserted":1,"deleted":0,"cursor":11,"batches":1,"conservative_rounds":1,"scope_sites":["EAST","RIVERSIDE"],"duration_ms":12}
+  [PASS] 已提交的 T2 改派（B->EAST）本轮已同步 —— ('EAST', 'active')
+  [PASS] 在途 T1 的效果（A->RIVERSIDE）对下游不可见，A 仍是 EAST —— ('EAST', 'active')
+  [PASS] 在途写者未决时水位不越过 T1 的低 id（修复后的保守水位） —— cursor=11 id_a=12（旧协议会跳到 13 从而永久漏掉 T1）
+  [PASS] T1 延迟提交完成
+  [PASS] 【核心】T1 晚提交的改派 A->RIVERSIDE 未被漏同步 —— ('RIVERSIDE', 'active')
+  [PASS] T2 的改派 B->EAST 保持正确（无重复/回退） —— ('EAST', 'active')
+  [PASS] T1 提交后水位已越过两笔变更 —— cursor=13 id_b=13
+  [PASS] 源库最终状态与下游一致（A=RIVERSIDE, B=EAST） —— source A=('RIVERSIDE', 'active') B=('EAST', 'active')
+
+========================================================================
+阶段 2：换订快照未看到在途变更，提交后必须按新辖区同步
+========================================================================
+  [PASS] 登记 ALM-CONC-1204020207c144-SW1 @EAST —— HTTP 201
+  [PASS] 登记 ALM-CONC-1204020207c144-SW2 @RIVERSIDE —— HTTP 201
+  [PASS] 换订前干净同步 200 —— HTTP 200
+  [PASS] SW2 经网页改派 ->WEST 返回 200 —— HTTP 200
+  [PASS] 换订交错构造成立：在途 SW1 变更 id 更低 —— sw_low=16 sw_high=17 cur_before=15
+  [PASS] 换订请求返回 200 —— HTTP 200 {"ok":true,"generation":2,"old_sites":["EAST","RIVERSIDE"],"new_sites":["RIVERSIDE","WEST"],"alert_count":8,"snapshot_cursor":17,"cursor":15,"cursor_mode":"hold_previous_safe_cursor","source_writers_active":true,"injected_failure":null,"ale
+  [PASS] 订阅已切换为新辖区 RIVERSIDE+WEST —— sites=['RIVERSIDE', 'WEST']
+  [PASS] 快照水位为已提交最大 id，但持久化水位回退到换订前安全水位（在途低 id 提交后可被增量重扫） —— stored_cursor=15 cur_before=15 snapshot_max=17
+  [PASS] 快照包含已提交的 SW2=WEST —— ('WEST', 'active')
+  [PASS] 快照未看到在途 SW1（仍 EAST），新清单不含 SW1 —— SW1=None
+  [PASS] SW1 的在途改派已提交
+  [PASS] 【核心】换订时未入快照的 SW1，提交后按新辖区 WEST 同步入库 —— ('WEST', 'active')
+  [PASS] SW2 在新辖区清单中保持 WEST —— ('WEST', 'active')
+  [PASS] 换订后增量把水位推进到交错后的最大 id —— cursor=17 sw_high=17
+  [PASS] 增量同步没有篡改订阅范围（仍为新辖区） —— sites=['RIVERSIDE', 'WEST']
+
+========================================================================
+阶段 3：回滚留下的编号空缺不能卡住后续同步
+========================================================================
+  [PASS] 已制造回滚编号空缺 id=18
+  [PASS] 空缺后登记 ALM-CONC-1204020207c144-GOK @RIVERSIDE —— HTTP 201
+  [PASS] 含编号空缺的一轮同步返回 200 —— HTTP 200 {"ok":true,"processed_changes":1,"upserted":1,"deleted":0,"cursor":19,"batches":1,"conservative_rounds":0,"scope_sites":["RIVERSIDE","WEST"],"duration_ms":10}
+  [PASS] 空缺之后的变更正常同步（未被空缺卡住） —— ('RIVERSIDE', 'active')
+  [PASS] 水位已越过回滚空缺继续推进 —— cursor=19 gap_id=18
+  [PASS] 再跑一轮无新变更时 processed_changes=0（不重刷历史） —— HTTP 200 processed=0
+
+========================================================================
+阶段 4：下游一批写入失败，重试不得跳过尚未落库的变更
+========================================================================
+  [PASS] 登记 ALM-CONC-1204020207c144-F1 —— HTTP 201
+  [PASS] 登记 ALM-CONC-1204020207c144-F2 —— HTTP 201
+  [PASS] 登记 ALM-CONC-1204020207c144-F3 —— HTTP 201
+  [PASS] 已在下游 alerts 安装“整批写入必失败”触发器
+  [PASS] 故障期间登记 ALM-CONC-1204020207c144-F4（源库成功） —— HTTP 201
+  [PASS] 故障期间登记 ALM-CONC-1204020207c144-F5（源库成功） —— HTTP 201
+  [PASS] 故障批次手动同步返回 500 —— HTTP 500（期望 500）Internal Server Error
+  [PASS] 同步状态标记 ok=false 且记录错误 —— ok=False error=RaiseException: injected downstream batch failure (concurrency_check)
+CONTEXT:  PL/pgSQL function conc_conc_inject_batch_fail() line 3 at RAISE
+  [PASS] 失败批次回滚后订阅水位不前进 —— cursor_before=22 cursor_after_fail=22
+  [PASS] 失败批次的 F4/F5 均未落库（整事务回滚） —— F4=None F5=None
+  [PASS] 故障触发器与函数已拆除
+  [PASS] 拆除故障后重试同步返回 200 —— HTTP 200 {"ok":true,"processed_changes":2,"upserted":2,"deleted":0,"cursor":24,"batches":1,"conservative_rounds":0,"scope_sites":["RIVERSIDE","WEST"],"duration_ms":11}
+  [PASS] 【核心】重试后失败批次中尚未落库的 F4/F5 全部补齐，F1-F3 无丢失 —— {"ALM-CONC-1204020207c144-F1": ["RIVERSIDE", "active"], "ALM-CONC-1204020207c144-F2": ["RIVERSIDE", "active"], "ALM-CONC-1204020207c144-F3": ["RIVERSIDE", "active"], "ALM-CONC-1204020207c144-F4": ["RIVERSIDE", "active"], "ALM-CONC-1204020207c144-F5": ["RIVERSIDE", "active"]}
+  [PASS] 重试后最近同步状态恢复 ok=true —— ok=True error=None
+
+========================================================================
+阶段 5：8 个线程并发改派 8 条不同告警（网页真实路径）
+========================================================================
+  [PASS] 8 条风暴告警全部登记
+  [PASS] 8 个并发改派请求全部 HTTP 200 —— 8/8 200
+  [PASS] 【核心】并发改派的 8 笔不同告警全部按 WEST 收敛，无一漏同步 —— 未收敛：{}
+  [PASS] 源库侧 8 笔改派也全部为 WEST —— {}
+
+########################################################################
+并发校验结果：58 通过 / 0 失败
+
+结构化结果已写入 /tmp/duty-lab/concurrency-fixed-run2.json

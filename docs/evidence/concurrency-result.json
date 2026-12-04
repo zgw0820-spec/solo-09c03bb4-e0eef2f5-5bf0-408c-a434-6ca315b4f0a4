@@ -1,0 +1,297 @@
+{
+  "rid": "1204020207c144",
+  "passed": 58,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "网页 /api/health 可访问",
+      "ok": true,
+      "detail": "status=ok"
+    },
+    {
+      "name": "两库均连通",
+      "ok": true,
+      "detail": "source=True downstream=True"
+    },
+    {
+      "name": "调用 /api/admin/reset 重置两库样例",
+      "ok": true,
+      "detail": "HTTP 200 {\"wiped\":true,\"seed\":{\"seeded_source_alerts\":9,\"created_subscription\":true,\"old_sites\":[\"EAST\",\"RIVERSIDE\"],\"new_sites\":[\"RIVERSIDE\",\"WEST\"],\"overlap_sites\":[\"RIVERSIDE\"]},\"sync\":{\"ok\":true,\"processed"
+    },
+    {
+      "name": "重置后旧辖区基线 7 条种子已同步",
+      "ok": true,
+      "detail": "count=7"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-A @EAST",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-B @RIVERSIDE",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "A/B 登记后均已同步下游",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "T1 已写入变更记录（低 id）且事务未提交",
+      "ok": true,
+      "detail": "change id=12"
+    },
+    {
+      "name": "T2 经网页改派 B -> EAST 返回 200",
+      "ok": true,
+      "detail": "HTTP 200 {\"ok\":true,\"alert\":{\"id\":\"90771b91-c86b-4097-aaa7-29a30053735e\",\"alert_no\":\"ALM-CONC-1204020207c144-B\",\"site_code\":\"EAST\",\"title\":\"并发校验 B（快提交事务）\",\"severity\":\"in"
+    },
+    {
+      "name": "交错构造成立：T2 变更 id 大于 T1",
+      "ok": true,
+      "detail": "id_a=12 id_b=13"
+    },
+    {
+      "name": "交错期间手动同步返回 200",
+      "ok": true,
+      "detail": "HTTP 200 {\"ok\":true,\"processed_changes\":1,\"upserted\":1,\"deleted\":0,\"cursor\":11,\"batches\":1,\"conservative_rounds\":1,\"scope_sites\":[\"EAST\",\"RIVERSIDE\"],\"duration_ms\":12}"
+    },
+    {
+      "name": "已提交的 T2 改派（B->EAST）本轮已同步",
+      "ok": true,
+      "detail": "('EAST', 'active')"
+    },
+    {
+      "name": "在途 T1 的效果（A->RIVERSIDE）对下游不可见，A 仍是 EAST",
+      "ok": true,
+      "detail": "('EAST', 'active')"
+    },
+    {
+      "name": "在途写者未决时水位不越过 T1 的低 id（修复后的保守水位）",
+      "ok": true,
+      "detail": "cursor=11 id_a=12（旧协议会跳到 13 从而永久漏掉 T1）"
+    },
+    {
+      "name": "T1 延迟提交完成",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "【核心】T1 晚提交的改派 A->RIVERSIDE 未被漏同步",
+      "ok": true,
+      "detail": "('RIVERSIDE', 'active')"
+    },
+    {
+      "name": "T2 的改派 B->EAST 保持正确（无重复/回退）",
+      "ok": true,
+      "detail": "('EAST', 'active')"
+    },
+    {
+      "name": "T1 提交后水位已越过两笔变更",
+      "ok": true,
+      "detail": "cursor=13 id_b=13"
+    },
+    {
+      "name": "源库最终状态与下游一致（A=RIVERSIDE, B=EAST）",
+      "ok": true,
+      "detail": "source A=('RIVERSIDE', 'active') B=('EAST', 'active')"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-SW1 @EAST",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-SW2 @RIVERSIDE",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "换订前干净同步 200",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "name": "SW2 经网页改派 ->WEST 返回 200",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "name": "换订交错构造成立：在途 SW1 变更 id 更低",
+      "ok": true,
+      "detail": "sw_low=16 sw_high=17 cur_before=15"
+    },
+    {
+      "name": "换订请求返回 200",
+      "ok": true,
+      "detail": "HTTP 200 {\"ok\":true,\"generation\":2,\"old_sites\":[\"EAST\",\"RIVERSIDE\"],\"new_sites\":[\"RIVERSIDE\",\"WEST\"],\"alert_count\":8,\"snapshot_cursor\":17,\"cursor\":15,\"cursor_mode\":\"hold_previous_safe_cursor\",\"source_writers_active\":true,\"injected_failure\":null,\"ale"
+    },
+    {
+      "name": "订阅已切换为新辖区 RIVERSIDE+WEST",
+      "ok": true,
+      "detail": "sites=['RIVERSIDE', 'WEST']"
+    },
+    {
+      "name": "快照水位为已提交最大 id，但持久化水位回退到换订前安全水位（在途低 id 提交后可被增量重扫）",
+      "ok": true,
+      "detail": "stored_cursor=15 cur_before=15 snapshot_max=17"
+    },
+    {
+      "name": "快照包含已提交的 SW2=WEST",
+      "ok": true,
+      "detail": "('WEST', 'active')"
+    },
+    {
+      "name": "快照未看到在途 SW1（仍 EAST），新清单不含 SW1",
+      "ok": true,
+      "detail": "SW1=None"
+    },
+    {
+      "name": "SW1 的在途改派已提交",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "【核心】换订时未入快照的 SW1，提交后按新辖区 WEST 同步入库",
+      "ok": true,
+      "detail": "('WEST', 'active')"
+    },
+    {
+      "name": "SW2 在新辖区清单中保持 WEST",
+      "ok": true,
+      "detail": "('WEST', 'active')"
+    },
+    {
+      "name": "换订后增量把水位推进到交错后的最大 id",
+      "ok": true,
+      "detail": "cursor=17 sw_high=17"
+    },
+    {
+      "name": "增量同步没有篡改订阅范围（仍为新辖区）",
+      "ok": true,
+      "detail": "sites=['RIVERSIDE', 'WEST']"
+    },
+    {
+      "name": "已制造回滚编号空缺 id=18",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "空缺后登记 ALM-CONC-1204020207c144-GOK @RIVERSIDE",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "含编号空缺的一轮同步返回 200",
+      "ok": true,
+      "detail": "HTTP 200 {\"ok\":true,\"processed_changes\":1,\"upserted\":1,\"deleted\":0,\"cursor\":19,\"batches\":1,\"conservative_rounds\":0,\"scope_sites\":[\"RIVERSIDE\",\"WEST\"],\"duration_ms\":10}"
+    },
+    {
+      "name": "空缺之后的变更正常同步（未被空缺卡住）",
+      "ok": true,
+      "detail": "('RIVERSIDE', 'active')"
+    },
+    {
+      "name": "水位已越过回滚空缺继续推进",
+      "ok": true,
+      "detail": "cursor=19 gap_id=18"
+    },
+    {
+      "name": "再跑一轮无新变更时 processed_changes=0（不重刷历史）",
+      "ok": true,
+      "detail": "HTTP 200 processed=0"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-F1",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-F2",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "登记 ALM-CONC-1204020207c144-F3",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "已在下游 alerts 安装“整批写入必失败”触发器",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "故障期间登记 ALM-CONC-1204020207c144-F4（源库成功）",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "故障期间登记 ALM-CONC-1204020207c144-F5（源库成功）",
+      "ok": true,
+      "detail": "HTTP 201"
+    },
+    {
+      "name": "故障批次手动同步返回 500",
+      "ok": true,
+      "detail": "HTTP 500（期望 500）Internal Server Error"
+    },
+    {
+      "name": "同步状态标记 ok=false 且记录错误",
+      "ok": true,
+      "detail": "ok=False error=RaiseException: injected downstream batch failure (concurrency_check)\nCONTEXT:  PL/pgSQL function conc_conc_inject_batch_fail() line 3 at RAISE"
+    },
+    {
+      "name": "失败批次回滚后订阅水位不前进",
+      "ok": true,
+      "detail": "cursor_before=22 cursor_after_fail=22"
+    },
+    {
+      "name": "失败批次的 F4/F5 均未落库（整事务回滚）",
+      "ok": true,
+      "detail": "F4=None F5=None"
+    },
+    {
+      "name": "故障触发器与函数已拆除",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "拆除故障后重试同步返回 200",
+      "ok": true,
+      "detail": "HTTP 200 {\"ok\":true,\"processed_changes\":2,\"upserted\":2,\"deleted\":0,\"cursor\":24,\"batches\":1,\"conservative_rounds\":0,\"scope_sites\":[\"RIVERSIDE\",\"WEST\"],\"duration_ms\":11}"
+    },
+    {
+      "name": "【核心】重试后失败批次中尚未落库的 F4/F5 全部补齐，F1-F3 无丢失",
+      "ok": true,
+      "detail": "{\"ALM-CONC-1204020207c144-F1\": [\"RIVERSIDE\", \"active\"], \"ALM-CONC-1204020207c144-F2\": [\"RIVERSIDE\", \"active\"], \"ALM-CONC-1204020207c144-F3\": [\"RIVERSIDE\", \"active\"], \"ALM-CONC-1204020207c144-F4\": [\"RIVERSIDE\", \"active\"], \"ALM-CONC-1204020207c144-F5\": [\"RIVERSIDE\", \"active\"]}"
+    },
+    {
+      "name": "重试后最近同步状态恢复 ok=true",
+      "ok": true,
+      "detail": "ok=True error=None"
+    },
+    {
+      "name": "8 条风暴告警全部登记",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "8 个并发改派请求全部 HTTP 200",
+      "ok": true,
+      "detail": "8/8 200"
+    },
+    {
+      "name": "【核心】并发改派的 8 笔不同告警全部按 WEST 收敛，无一漏同步",
+      "ok": true,
+      "detail": "未收敛：{}"
+    },
+    {
+      "name": "源库侧 8 笔改派也全部为 WEST",
+      "ok": true,
+      "detail": "{}"
+    }
+  ]
+}
